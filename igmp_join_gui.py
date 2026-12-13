@@ -15,6 +15,7 @@ import os
 import platform
 import re
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -907,6 +908,185 @@ def run_querier_helper(port, token):
         os._exit(0)
 
 
+class KernelIgmpMonitor:
+    """Querier analysis without privileges (macOS).
+
+    The kernel processes IGMP queries itself and keeps per-interface state
+    that is readable through sysctl: `net.inet.igmp.ifinfo.<ifindex>`
+    (host compatibility mode, "querier present" timers, and the values an
+    IGMPv3 querier advertises) and `net.inet.igmp.v3stats` (system-wide
+    counters). From these we derive: querier present, IGMP version, query
+    interval. The querier's *address* is not kept by the kernel — that needs
+    the packet capture (QuerierMonitor)."""
+
+    POLL = 0.25
+    NO_QUERIER_AFTER = 150      # s without any query -> "probably no querier"
+    _IFINFO = ("ifindex", "version", "v1_timer", "v2_timer", "v3_timer",
+               "flags", "rv", "qi", "qri", "uri")
+
+    @staticmethod
+    def supported():
+        return SYSTEM == "Darwin"
+
+    def __init__(self, iface_name):
+        if not self.supported():
+            raise OSError("kernel IGMP view is only available on macOS")
+        import ctypes
+        import ctypes.util
+        self._ct = ctypes
+        self._libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+        mib = (ctypes.c_int * 8)()
+        n = ctypes.c_size_t(8)
+        if self._libc.sysctlnametomib(b"net.inet.igmp.ifinfo", mib, ctypes.byref(n)) != 0:
+            raise OSError("sysctl net.inet.igmp.ifinfo not available")
+        self.iface = iface_name
+        idx = socket.if_nametoindex(iface_name)
+        self._mib = (ctypes.c_int * (n.value + 1))(*list(mib)[:n.value], idx)
+        self._miblen = n.value + 1
+        self.lock = threading.Lock()
+        self.started = time.time()
+        self.events = 0              # queries attributed to this interface
+        self.last_seen = None
+        self.last_general = None
+        self.measured = None         # s between the last two general queries
+        self.v3_iface_seen = None    # last v3 query seen on this interface
+        self.sys_v3_seen = None      # last v3 query seen system-wide
+        self.sys_last_general = None
+        self.sys_measured = None
+        self.info = self._ifinfo()   # raises OSError if unreadable (e.g. sandbox)
+        self.stats0 = self.stats = self._stats()
+        self._stop = threading.Event()
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    # -- sysctl ---------------------------------------------------------------
+
+    def _ifinfo(self):
+        ct = self._ct
+        buf = ct.create_string_buffer(64)
+        sz = ct.c_size_t(64)
+        if self._libc.sysctl(self._mib, self._miblen, buf, ct.byref(sz), None, 0) != 0:
+            raise OSError(ct.get_errno(), "sysctl net.inet.igmp.ifinfo failed")
+        return dict(zip(self._IFINFO, struct.unpack("10I", buf.raw[:40])))
+
+    def _stats(self):
+        """System-wide query counters, or None if unavailable."""
+        ct = self._ct
+        buf = ct.create_string_buffer(256)
+        sz = ct.c_size_t(256)
+        if self._libc.sysctlbyname(b"net.inet.igmp.v3stats", buf, ct.byref(sz), None, 0) != 0:
+            return None
+        if sz.value < 8 + 9 * 8:
+            return None
+        v = struct.unpack("9Q", buf.raw[8:8 + 72])   # after version + length
+        return {"v1v2": v[4], "v3": v[5], "general": v[7], "group": v[8]}
+
+    # -- polling --------------------------------------------------------------
+
+    def _loop(self):
+        prev, pstats = self.info, self.stats
+        while not self._stop.wait(self.POLL):
+            try:
+                cur, cstats = self._ifinfo(), self._stats()
+            except OSError:
+                continue
+            now = time.time()
+            d = {k: (cstats[k] - pstats[k]) if cstats and pstats else 0
+                 for k in ("v1v2", "v3", "general", "group")}
+            # the "querier present" timers restart with every v1/v2 query on
+            # this interface; the v3 interface timer starts with a v3 general query
+            legacy = cur["v1_timer"] > prev["v1_timer"] or cur["v2_timer"] > prev["v2_timer"]
+            v3 = cur["v3_timer"] > prev["v3_timer"]
+            with self.lock:
+                if legacy or v3:
+                    # counters are system-wide: used only to tell a general
+                    # query from a group-specific one
+                    general = v3 or not (d["group"] > 0 and d["general"] == 0)
+                    self.events += 1
+                    self.last_seen = now
+                    if v3:
+                        self.v3_iface_seen = now
+                    if general:
+                        if self.last_general:
+                            self.measured = now - self.last_general
+                        self.last_general = now
+                if d["v3"] > 0:
+                    self.sys_v3_seen = now
+                if d["general"] > 0:
+                    if self.sys_last_general:
+                        self.sys_measured = now - self.sys_last_general
+                    self.sys_last_general = now
+                self.info, self.stats = cur, cstats
+            prev, pstats = cur, cstats
+
+    # -- results --------------------------------------------------------------
+
+    def status(self):
+        now = time.time()
+        with self.lock:
+            i = dict(self.info)
+            horizon = 3 * max(i["qi"], 60)
+            version, attribution = None, None
+            if i["v1_timer"] > 0:
+                version, attribution = 1, "interface"
+            elif i["v2_timer"] > 0:
+                version, attribution = 2, "interface"
+            elif self.v3_iface_seen and now - self.v3_iface_seen < horizon:
+                version, attribution = 3, "interface"
+            elif i["version"] == 3 and self.sys_v3_seen and now - self.sys_v3_seen < horizon:
+                version, attribution = 3, "system-wide"   # could be another interface
+            measured = self.measured if attribution != "system-wide" else self.sys_measured
+            counters = None
+            if self.stats and self.stats0:
+                counters = {k: self.stats[k] - self.stats0[k] for k in self.stats}
+            st = {
+                "iface": self.iface, "present": version is not None, "version": version,
+                "attribution": attribution, "measured": measured,
+                "qqic": i["qi"] if version == 3 else None,
+                "max_resp": i["qri"] if version == 3 else None,
+                "rv": i["rv"] if version == 3 else None,
+                "last_ago": (now - self.last_seen) if self.last_seen else None,
+                "events": self.events, "counters": counters,
+                "watching": now - self.started,
+            }
+        st["text"] = self._text(st)
+        return st
+
+    def _text(self, st):
+        head = f"Kernel view on {st['iface']} (no admin rights): "
+        lines = []
+        if st["present"]:
+            head += f"IGMPv{st['version']} querier present"
+            if st["attribution"] == "system-wide":
+                head += " (seen system-wide, may be another interface)"
+            iv = []
+            if st["qqic"]:
+                iv.append(f"{st['qqic']} s (QQIC)")
+            if st["measured"]:
+                iv.append(f"{st['measured']:.1f} s measured")
+            line = "  Query interval: " + (" / ".join(iv) if iv else "measuring … (needs two general queries)")
+            if st["version"] == 3:
+                line += f" · Max Resp: {st['max_resp']} s · Robustness: {st['rv']}"
+            if st["last_ago"] is not None:
+                line += f" · last query {st['last_ago']:.0f} s ago"
+            lines.append(line)
+        elif st["watching"] > self.NO_QUERIER_AFTER:
+            head += "NO QUERIER SEEN"
+            lines.append(f"  No IGMP query for {st['watching']:.0f} s — there is probably no querier on "
+                         "this network. With IGMP snooping, joins then expire on the switch.")
+        else:
+            head += "no querier seen yet"
+            lines.append(f"  Watching for {st['watching']:.0f} s. A v1/v2 querier shows at once, "
+                         "an IGMPv3 querier with its next query.")
+        c = st["counters"]
+        if c is not None:
+            lines.append(f"  Queries received system-wide since start: {c['general']} general, "
+                         f"{c['group']} group-specific ({c['v1v2']} v1/v2, {c['v3']} v3)")
+        return "\n".join([head] + lines)
+
+    def stop(self):
+        self._stop.set()
+
+
 class QuerierMonitor:
     """Facade: captures in-process when privileged, otherwise via the
     elevated helper. `status()` yields the querier list, `phase()` a
@@ -1189,10 +1369,21 @@ class App:
         qtop.pack(fill="x", padx=6, pady=(4, 0))
         self.q_btn = ttk.Button(qtop, text="Start analysis", command=self.toggle_querier)
         self.q_btn.pack(side="left")
-        self.qmon = None
-        self.q_text = tk.StringVar(value=(
-            "Listens for IGMP queries on the selected interface: querier IP, IGMP version, "
-            "query interval, MAC + vendor. Elevated rights are requested via the system dialog."))
+        self.q_cap_btn = ttk.Button(qtop, text="Show querier IP + MAC (admin)",
+                                    command=self.start_capture, state="disabled")
+        self.q_cap_btn.pack(side="left", padx=6)
+        self.qmon = None          # packet capture: querier IP, MAC, vendor (needs admin)
+        self.kmon = None          # kernel view: version + interval, no privileges (macOS)
+        self.q_iface_ip = None
+        if KernelIgmpMonitor.supported():
+            intro = ("Shows IGMP version and query interval of the querier on the selected "
+                     "interface, no admin rights needed.\nQuerier IP, MAC + vendor need a packet "
+                     "capture: admin rights are then requested via the system dialog.")
+        else:
+            intro = ("Listens for IGMP queries on the selected interface: querier IP, IGMP "
+                     "version, query interval, MAC + vendor. Elevated rights are requested "
+                     "via the system dialog.")
+        self.q_text = tk.StringVar(value=intro)
         ttk.Label(qf, textvariable=self.q_text, justify="left",
                   font=("Courier" if SYSTEM == "Windows" else "Menlo", 12)
                   ).pack(fill="x", padx=8, pady=(4, 8))
@@ -1426,32 +1617,63 @@ class App:
     # -- querier --------------------------------------------------------------
 
     def toggle_querier(self):
-        if self.qmon:
-            self.qmon.stop()
-            self.qmon = None
+        if self.kmon or self.qmon:
+            if self.kmon:
+                self.kmon.stop()
+                self.kmon = None
+            if self.qmon:
+                self.qmon.stop()
+                self.qmon = None
             self.q_btn.configure(text="Start analysis")
+            self.q_cap_btn.configure(state="disabled")
             self.q_text.set("Analysis stopped.")
             return
         idx = self.c_iface.current()
         if idx < 0 or idx >= len(self.ifaces):
             self.q_text.set("Please select an interface.")
             return
-        _name, ip = self.ifaces[idx]
-        self.qmon = QuerierMonitor(ip)   # asks for privileges via system dialog if needed
+        name, ip = self.ifaces[idx]
+        self.q_iface_ip = ip
+        if KernelIgmpMonitor.supported():
+            try:
+                self.kmon = KernelIgmpMonitor(name)   # stage 1: no privileges
+            except OSError:
+                self.kmon = None
+        privileged = hasattr(os, "geteuid") and os.geteuid() == 0
+        if self.kmon is None or privileged:
+            self.qmon = QuerierMonitor(ip)   # asks for privileges via system dialog if needed
         self.q_btn.configure(text="Stop analysis")
-        self._show_phase()
+        self.q_cap_btn.configure(state="normal" if self.qmon is None else "disabled")
+        self._render_querier()
 
-    def _show_phase(self):
+    def start_capture(self):
+        """Stage 2: packet capture for querier IP + MAC (system dialog asks for admin rights)."""
+        if self.qmon is None and self.q_iface_ip and self.kmon:
+            self.qmon = QuerierMonitor(self.q_iface_ip)
+            self.q_cap_btn.configure(state="disabled")
+            self._render_querier()
+
+    def _phase_text(self):
         kind, msg = self.qmon.phase()
         if kind == "ok":
-            self.q_text.set(f"{msg} — waiting for IGMP queries … "
-                            "(general queries typically arrive every 60–125 s)")
-        elif kind == "wait":
-            self.q_text.set(msg)
-        else:
-            self.q_text.set(f"Error: {msg}\nFallback: run the app with elevated rights "
-                            "(macOS: sudo …/Contents/MacOS/\"IGMP Test Tool\", "
-                            "Windows: 'Run as administrator').")
+            return (f"{msg} — waiting for IGMP queries … "
+                    "(general queries typically arrive every 60–125 s)")
+        if kind == "wait":
+            return msg
+        return (f"Error: {msg}\nFallback: run the app with elevated rights "
+                "(macOS: sudo …/Contents/MacOS/\"IGMP Test Tool\", "
+                "Windows: 'Run as administrator').")
+
+    def _render_querier(self):
+        parts = []
+        if self.kmon:
+            parts.append(self.kmon.status()["text"])
+        if self.qmon:
+            qs = self.qmon.status()
+            parts.append(self._format_queriers(qs) if qs else self._phase_text())
+        elif self.kmon:
+            parts.append("Querier IP, MAC + vendor: click 'Show querier IP + MAC (admin)'.")
+        self.q_text.set("\n".join(parts))
 
     @staticmethod
     def _format_queriers(qs):
@@ -1512,17 +1734,15 @@ class App:
                     "●", j.group, j.source or "*", f"{j.iface_name} ({j.iface_ip})",
                     port_s, pkts_s, rate_s, fmt_uptime(now - j.started)),
                     tags=(tag,))
-            if self.qmon:
-                qs = self.qmon.status()
-                if qs:
-                    self.q_text.set(self._format_queriers(qs))
-                else:
-                    self._show_phase()
+            if self.kmon or self.qmon:
+                self._render_querier()
         except Exception:  # noqa: BLE001
             _log_crash("tick", *sys.exc_info())
         self.root.after(1000, self.tick)
 
     def on_close(self):
+        if self.kmon:
+            self.kmon.stop()
         if self.qmon:
             self.qmon.stop()
         QuerierMonitor.shutdown_helper()

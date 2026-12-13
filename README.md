@@ -93,15 +93,26 @@ The library is a plain JSON file shared by the native app and the web GUI
 
 ## Querier analysis
 
-Both variants can analyse the IGMP querier on the network ("Start analysis"
-button): querier IP, IGMP version (v1/v2/v3), query interval (from the QQIC
-field for v3, additionally measured between two general queries), max
-response time, the querier's MAC address including vendor (OUI lookup online
-via macvendors.com) and — if several queriers are visible — which one wins
-the election (lowest IP).
+"Start analysis" shows what the IGMP querier on the selected interface is
+doing, in two stages:
 
-Capturing IGMP needs a raw socket, i.e. elevated rights. **You don't have to
-start the app as root/admin** — on "Start analysis" the tool asks through the
+**Stage 1 — no admin rights (macOS).** The kernel evaluates IGMP queries
+itself; the tool reads that state (`sysctl net.inet.igmp.*`) and shows
+immediately:
+
+- whether a querier is present at all (after 150 s without any query it
+  reports **NO QUERIER SEEN**, the classic reason for joins that expire on
+  snooping switches)
+- the IGMP version (v1/v2/v3)
+- the query interval, measured between two general queries; for IGMPv3 also
+  the values the querier advertises (QQIC, max response time, robustness)
+- how many queries arrived since the start
+
+**Stage 2 — "Show querier IP + MAC (admin)".** The kernel does not keep the
+querier's address, so IP, MAC address, vendor (OUI lookup online via
+macvendors.com) and the querier election (lowest IP wins, if several are
+visible) need a packet capture on a raw socket, i.e. elevated rights. **You
+don't have to start the app as root/admin** — the tool asks through the
 system's own dialog and runs only a small capture helper elevated:
 
 | Platform | What you see |
@@ -109,6 +120,9 @@ system's own dialog and runs only a small capture helper elevated:
 | macOS | the standard password prompt ("osascript wants to make changes") |
 | Windows | a UAC prompt (Yes/No) |
 | Linux | the polkit dialog (`pkexec`); without polkit fall back to `sudo` |
+
+On Windows and Linux there is no stage 1; "Start analysis" goes straight to
+the capture.
 
 The helper is this same script/executable started with `--querier-helper`; it
 streams the parsed queries back to the (unprivileged) app over a loopback TCP
@@ -121,8 +135,8 @@ macOS note: a root process started this way may not read files inside
 app/script lives there, the tool copies itself to a temp folder for the
 helper automatically; from `/Applications` it runs directly.
 
-General queries typically arrive only every 60–125 s — wait a moment after
-starting the analysis. Joins/statistics never need elevated privileges.
+General queries typically arrive only every 60–125 s — the measured interval
+needs two of them. Joins/statistics never need elevated privileges.
 
 ## Antivirus false positives (Windows)
 

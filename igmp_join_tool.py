@@ -915,6 +915,185 @@ def run_querier_helper(port, token):
         os._exit(0)
 
 
+class KernelIgmpMonitor:
+    """Querier analysis without privileges (macOS).
+
+    The kernel processes IGMP queries itself and keeps per-interface state
+    that is readable through sysctl: `net.inet.igmp.ifinfo.<ifindex>`
+    (host compatibility mode, "querier present" timers, and the values an
+    IGMPv3 querier advertises) and `net.inet.igmp.v3stats` (system-wide
+    counters). From these we derive: querier present, IGMP version, query
+    interval. The querier's *address* is not kept by the kernel — that needs
+    the packet capture (QuerierMonitor)."""
+
+    POLL = 0.25
+    NO_QUERIER_AFTER = 150      # s without any query -> "probably no querier"
+    _IFINFO = ("ifindex", "version", "v1_timer", "v2_timer", "v3_timer",
+               "flags", "rv", "qi", "qri", "uri")
+
+    @staticmethod
+    def supported():
+        return SYSTEM == "Darwin"
+
+    def __init__(self, iface_name):
+        if not self.supported():
+            raise OSError("kernel IGMP view is only available on macOS")
+        import ctypes
+        import ctypes.util
+        self._ct = ctypes
+        self._libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+        mib = (ctypes.c_int * 8)()
+        n = ctypes.c_size_t(8)
+        if self._libc.sysctlnametomib(b"net.inet.igmp.ifinfo", mib, ctypes.byref(n)) != 0:
+            raise OSError("sysctl net.inet.igmp.ifinfo not available")
+        self.iface = iface_name
+        idx = socket.if_nametoindex(iface_name)
+        self._mib = (ctypes.c_int * (n.value + 1))(*list(mib)[:n.value], idx)
+        self._miblen = n.value + 1
+        self.lock = threading.Lock()
+        self.started = time.time()
+        self.events = 0              # queries attributed to this interface
+        self.last_seen = None
+        self.last_general = None
+        self.measured = None         # s between the last two general queries
+        self.v3_iface_seen = None    # last v3 query seen on this interface
+        self.sys_v3_seen = None      # last v3 query seen system-wide
+        self.sys_last_general = None
+        self.sys_measured = None
+        self.info = self._ifinfo()   # raises OSError if unreadable (e.g. sandbox)
+        self.stats0 = self.stats = self._stats()
+        self._stop = threading.Event()
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    # -- sysctl ---------------------------------------------------------------
+
+    def _ifinfo(self):
+        ct = self._ct
+        buf = ct.create_string_buffer(64)
+        sz = ct.c_size_t(64)
+        if self._libc.sysctl(self._mib, self._miblen, buf, ct.byref(sz), None, 0) != 0:
+            raise OSError(ct.get_errno(), "sysctl net.inet.igmp.ifinfo failed")
+        return dict(zip(self._IFINFO, struct.unpack("10I", buf.raw[:40])))
+
+    def _stats(self):
+        """System-wide query counters, or None if unavailable."""
+        ct = self._ct
+        buf = ct.create_string_buffer(256)
+        sz = ct.c_size_t(256)
+        if self._libc.sysctlbyname(b"net.inet.igmp.v3stats", buf, ct.byref(sz), None, 0) != 0:
+            return None
+        if sz.value < 8 + 9 * 8:
+            return None
+        v = struct.unpack("9Q", buf.raw[8:8 + 72])   # after version + length
+        return {"v1v2": v[4], "v3": v[5], "general": v[7], "group": v[8]}
+
+    # -- polling --------------------------------------------------------------
+
+    def _loop(self):
+        prev, pstats = self.info, self.stats
+        while not self._stop.wait(self.POLL):
+            try:
+                cur, cstats = self._ifinfo(), self._stats()
+            except OSError:
+                continue
+            now = time.time()
+            d = {k: (cstats[k] - pstats[k]) if cstats and pstats else 0
+                 for k in ("v1v2", "v3", "general", "group")}
+            # the "querier present" timers restart with every v1/v2 query on
+            # this interface; the v3 interface timer starts with a v3 general query
+            legacy = cur["v1_timer"] > prev["v1_timer"] or cur["v2_timer"] > prev["v2_timer"]
+            v3 = cur["v3_timer"] > prev["v3_timer"]
+            with self.lock:
+                if legacy or v3:
+                    # counters are system-wide: used only to tell a general
+                    # query from a group-specific one
+                    general = v3 or not (d["group"] > 0 and d["general"] == 0)
+                    self.events += 1
+                    self.last_seen = now
+                    if v3:
+                        self.v3_iface_seen = now
+                    if general:
+                        if self.last_general:
+                            self.measured = now - self.last_general
+                        self.last_general = now
+                if d["v3"] > 0:
+                    self.sys_v3_seen = now
+                if d["general"] > 0:
+                    if self.sys_last_general:
+                        self.sys_measured = now - self.sys_last_general
+                    self.sys_last_general = now
+                self.info, self.stats = cur, cstats
+            prev, pstats = cur, cstats
+
+    # -- results --------------------------------------------------------------
+
+    def status(self):
+        now = time.time()
+        with self.lock:
+            i = dict(self.info)
+            horizon = 3 * max(i["qi"], 60)
+            version, attribution = None, None
+            if i["v1_timer"] > 0:
+                version, attribution = 1, "interface"
+            elif i["v2_timer"] > 0:
+                version, attribution = 2, "interface"
+            elif self.v3_iface_seen and now - self.v3_iface_seen < horizon:
+                version, attribution = 3, "interface"
+            elif i["version"] == 3 and self.sys_v3_seen and now - self.sys_v3_seen < horizon:
+                version, attribution = 3, "system-wide"   # could be another interface
+            measured = self.measured if attribution != "system-wide" else self.sys_measured
+            counters = None
+            if self.stats and self.stats0:
+                counters = {k: self.stats[k] - self.stats0[k] for k in self.stats}
+            st = {
+                "iface": self.iface, "present": version is not None, "version": version,
+                "attribution": attribution, "measured": measured,
+                "qqic": i["qi"] if version == 3 else None,
+                "max_resp": i["qri"] if version == 3 else None,
+                "rv": i["rv"] if version == 3 else None,
+                "last_ago": (now - self.last_seen) if self.last_seen else None,
+                "events": self.events, "counters": counters,
+                "watching": now - self.started,
+            }
+        st["text"] = self._text(st)
+        return st
+
+    def _text(self, st):
+        head = f"Kernel view on {st['iface']} (no admin rights): "
+        lines = []
+        if st["present"]:
+            head += f"IGMPv{st['version']} querier present"
+            if st["attribution"] == "system-wide":
+                head += " (seen system-wide, may be another interface)"
+            iv = []
+            if st["qqic"]:
+                iv.append(f"{st['qqic']} s (QQIC)")
+            if st["measured"]:
+                iv.append(f"{st['measured']:.1f} s measured")
+            line = "  Query interval: " + (" / ".join(iv) if iv else "measuring … (needs two general queries)")
+            if st["version"] == 3:
+                line += f" · Max Resp: {st['max_resp']} s · Robustness: {st['rv']}"
+            if st["last_ago"] is not None:
+                line += f" · last query {st['last_ago']:.0f} s ago"
+            lines.append(line)
+        elif st["watching"] > self.NO_QUERIER_AFTER:
+            head += "NO QUERIER SEEN"
+            lines.append(f"  No IGMP query for {st['watching']:.0f} s — there is probably no querier on "
+                         "this network. With IGMP snooping, joins then expire on the switch.")
+        else:
+            head += "no querier seen yet"
+            lines.append(f"  Watching for {st['watching']:.0f} s. A v1/v2 querier shows at once, "
+                         "an IGMPv3 querier with its next query.")
+        c = st["counters"]
+        if c is not None:
+            lines.append(f"  Queries received system-wide since start: {c['general']} general, "
+                         f"{c['group']} group-specific ({c['v1v2']} v1/v2, {c['v3']} v3)")
+        return "\n".join([head] + lines)
+
+    def stop(self):
+        self._stop.set()
+
+
 class QuerierMonitor:
     """Facade: captures in-process when privileged, otherwise via the
     elevated helper. `status()` yields the querier list, `phase()` a
@@ -964,28 +1143,57 @@ class QuerierMonitor:
         _STAGED.clear()
 
 
-QMON = None
+QMON = None     # packet capture: querier IP, MAC, vendor (needs admin)
+KMON = None     # kernel view: version + interval, no privileges (macOS)
+QIFACE = None
 
 
 def api_querier(body):
-    global QMON
+    global QMON, KMON, QIFACE
     action = body.get("action")
     if action == "stop":
+        if KMON:
+            KMON.stop()
+            KMON = None
         if QMON:
             QMON.stop()
             QMON = None
         return {"ok": True}
     if action == "start":
-        if QMON:
+        if QMON or KMON:
             return {"ok": True}
         iface_ip = (body.get("iface_ip") or "").strip()
         try:
             ipaddress.ip_address(iface_ip)
         except ValueError:
             return {"error": "Please select an interface"}
-        QMON = QuerierMonitor(iface_ip)   # asks for privileges via system dialog if needed
+        QIFACE = iface_ip
+        name = _iface_name_for(iface_ip)
+        if KernelIgmpMonitor.supported() and name:
+            try:
+                KMON = KernelIgmpMonitor(name)   # stage 1: no privileges
+            except OSError:
+                KMON = None
+        privileged = hasattr(os, "geteuid") and os.geteuid() == 0
+        if KMON is None or privileged:
+            QMON = QuerierMonitor(iface_ip)   # asks for privileges via system dialog if needed
+        return {"ok": True}
+    if action == "capture":   # stage 2: querier IP + MAC via packet capture
+        if (KMON or QMON) and QMON is None and QIFACE:
+            QMON = QuerierMonitor(QIFACE)
         return {"ok": True}
     return {"error": "unknown action"}
+
+
+def querier_status():
+    if not (QMON or KMON):
+        return {"running": False, "queriers": [], "kernel": None, "capture": False}
+    out = {"running": True, "iface": QIFACE, "capture": QMON is not None,
+           "kernel": KMON.status() if KMON else None, "queriers": []}
+    if QMON:
+        kind, msg = QMON.phase()
+        out.update(phase=kind, message=msg, queriers=QMON.status())
+    return out
 
 
 class PortDetector:
@@ -1267,13 +1475,7 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/api/library":
             self._send_json({"items": LIBRARY.list(), "path": LIBRARY.path})
         elif self.path == "/api/querier":
-            if QMON:
-                kind, msg = QMON.phase()
-                self._send_json({"running": True, "iface": QMON.iface_ip,
-                                 "phase": kind, "message": msg,
-                                 "queriers": QMON.status()})
-            else:
-                self._send_json({"running": False, "queriers": []})
+            self._send_json(querier_status())
         else:
             self.send_error(404)
 
@@ -1437,10 +1639,13 @@ INDEX_HTML = r"""<!doctype html>
 
   <div class="toolbar">
     <h2>Querier analysis</h2>
-    <button class="ghost" id="qBtn">Start analysis</button>
+    <span>
+      <button class="ghost" id="qCapBtn" style="display:none; margin-right:8px">Show querier IP + MAC (admin)</button>
+      <button class="ghost" id="qBtn">Start analysis</button>
+    </span>
   </div>
   <div class="card">
-    <div id="qBody" class="muted" style="font-family:var(--mono); font-size:13.5px; white-space:pre-wrap; line-height:1.7;">Listens for IGMP queries on the selected interface: querier IP, IGMP version, query interval, MAC + vendor. Elevated rights are requested via the system dialog.</div>
+    <div id="qBody" class="muted" style="font-family:var(--mono); font-size:13.5px; white-space:pre-wrap; line-height:1.7;">Shows IGMP version and query interval of the querier on the selected interface (on macOS without admin rights). Querier IP, MAC + vendor need a packet capture: admin rights are then requested via the system dialog.</div>
   </div>
 
   <div class="toolbar">
@@ -1633,32 +1838,49 @@ $("qBtn").onclick = async () => {
   }
   pollQuerier();
 };
+$("qCapBtn").onclick = async () => { await api("/api/querier", {action: "capture"}); pollQuerier(); };
 
-async function pollQuerier() {
-  const d = await api("/api/querier");
-  qRunning = d.running;
-  $("qBtn").textContent = qRunning ? "Stop analysis" : "Start analysis";
-  if (!qRunning) return;
-  if (!d.queriers.length) {
-    const pre = d.phase === "error" ? "Error: " : "";
-    const tail = d.phase === "ok" ? " — waiting for IGMP queries … (general queries typically arrive every 60–125 s)"
-               : d.phase === "error" ? "\nFallback: start the server with sudo / as administrator." : "";
-    $("qBody").textContent = pre + d.message + tail;
-    return;
-  }
-  $("qBody").innerHTML = d.queriers.map(q => {
-    const iv = [q.qqic ? q.qqic + " s (QQIC)" : null,
-                q.measured ? q.measured.toFixed(1) + " s measured" : null]
-               .filter(Boolean).join(" / ") || "not yet known";
-    let mac;
-    if (q.ip === "0.0.0.0") mac = "not resolvable (proxy query with source 0.0.0.0)";
-    else if (q.mac) mac = `${q.mac} — ${q.vendor || "vendor not resolvable"}`;
-    else mac = "resolving …";
-    const el = q.elected && d.queriers.length > 1 ? ' <span class="rate">← active (lowest IP)</span>' : "";
-    return `<b style="color:var(--text)">Querier ${q.ip}</b>  (IGMPv${q.version})${el}
+function querierHtml(q, many) {
+  const iv = [q.qqic ? q.qqic + " s (QQIC)" : null,
+              q.measured ? q.measured.toFixed(1) + " s measured" : null]
+             .filter(Boolean).join(" / ") || "not yet known";
+  let mac;
+  if (q.ip === "0.0.0.0") mac = "not resolvable (proxy query with source 0.0.0.0)";
+  else if (q.mac) mac = `${q.mac} — ${escapeHtml(q.vendor || "vendor not resolvable")}`;
+  else mac = "resolving …";
+  const el = q.elected && many ? ' <span class="rate">← active (lowest IP)</span>' : "";
+  return `<b style="color:var(--text)">Querier ${q.ip}</b>  (IGMPv${q.version})${el}
   Query interval: ${iv} · Max Resp: ${q.max_resp.toFixed(1)} s · last seen ${q.ago.toFixed(0)} s ago
   MAC: ${mac}`;
-  }).join("\n\n");
+}
+
+async function pollQuerier() {
+  let d;
+  try { d = await api("/api/querier"); } catch (e) { return; }
+  qRunning = d.running;
+  $("qBtn").textContent = qRunning ? "Stop analysis" : "Start analysis";
+  $("qCapBtn").style.display = qRunning && d.kernel && !d.capture ? "" : "none";
+  if (!qRunning) return;
+  const parts = [];
+  if (d.kernel) {
+    const lines = escapeHtml(d.kernel.text).split("\n");
+    const cls = d.kernel.present ? "color:var(--text)" : "color:var(--danger)";
+    lines[0] = `<b style="${d.kernel.present || d.kernel.watching < 150 ? "color:var(--text)" : cls}">${lines[0]}</b>`;
+    parts.push(lines.join("\n"));
+  }
+  if (d.capture) {
+    if (d.queriers.length) {
+      parts.push(d.queriers.map(q => querierHtml(q, d.queriers.length > 1)).join("\n\n"));
+    } else {
+      const pre = d.phase === "error" ? "Error: " : "";
+      const tail = d.phase === "ok" ? " — waiting for IGMP queries … (general queries typically arrive every 60–125 s)"
+                 : d.phase === "error" ? "\nFallback: start the server with sudo / as administrator." : "";
+      parts.push(escapeHtml(pre + d.message + tail));
+    }
+  } else if (d.kernel) {
+    parts.push("Querier IP, MAC + vendor: click 'Show querier IP + MAC (admin)'.");
+  }
+  $("qBody").innerHTML = parts.join("\n\n");
 }
 setInterval(pollQuerier, 2000);
 pollQuerier();
