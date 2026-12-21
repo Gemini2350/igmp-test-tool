@@ -154,6 +154,17 @@ Note: if the antivirus quarantines `_internal\python3xx.dll` from the folder
 build, the exe fails with *"failed to load python3xx.dll"* — restore the file
 or use the single-file exe instead.
 
+## Parallels Desktop (macOS)
+
+While Parallels Desktop is running, macOS can stop putting IGMP reports on
+the wire. The join looks fine locally (`netstat -gn` lists the group, the
+kernel counts the report as sent), but the switch never sees it and the
+stream does not arrive. The tool shows a warning banner as long as a
+Parallels process is running. Quit Parallels Desktop, then leave and join
+again.
+
+To check what really leaves the interface: `sudo tcpdump -i en0 -n igmp`.
+
 ## Notes
 
 - Whether IGMPv2 or v3 is sent is decided by the OS stack (or the querier on

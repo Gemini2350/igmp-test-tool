@@ -94,6 +94,32 @@ def list_interfaces():
     return ifaces
 
 
+PARALLELS_WARNING = (
+    "Parallels Desktop is running. On macOS it can keep IGMP reports from reaching "
+    "the network: the join shows up here, but the switch never sees it. "
+    "Quit Parallels Desktop, then leave and join again.")
+
+
+def environment_warning():
+    """Things outside this tool that are known to break IGMP on this machine.
+
+    macOS + Parallels Desktop: the kernel counts membership reports as sent,
+    yet none of them reach the wire while Parallels runs. Its helpers are all
+    named prl_* (prl_client_app, prl_disp_service, prl_naptd, prl_vm_app).
+    """
+    if SYSTEM != "Darwin":
+        return ""
+    try:
+        out = subprocess.check_output(["ps", "-axo", "comm="], text=True,
+                                      errors="replace", timeout=5)
+    except Exception:  # noqa: BLE001
+        return ""
+    for line in out.splitlines():
+        if os.path.basename(line.strip()).startswith("prl_"):
+            return PARALLELS_WARNING
+    return ""
+
+
 # Ports tried when a join is made without a port ("auto-detect"). Always-on
 # discovery ports (mDNS 5353, SSDP 1900, WS-Discovery 3702) are left out on
 # purpose: their traffic would be attributed to any group.
@@ -1466,7 +1492,8 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
         elif self.path == "/api/interfaces":
-            self._send_json({"interfaces": list_interfaces(), "system": SYSTEM})
+            self._send_json({"interfaces": list_interfaces(), "system": SYSTEM,
+                             "warning": environment_warning()})
         elif self.path == "/api/joins":
             _housekeeping()
             with JOINS_LOCK:
@@ -1582,6 +1609,11 @@ INDEX_HTML = r"""<!doctype html>
     background: rgba(229, 83, 75, .08);
   }
   #msg.note { border-color: var(--border); color: var(--muted); background: transparent; }
+  #envWarn {
+    margin-bottom: 14px; padding: 10px 14px; border-radius: 8px; font-size: 14px;
+    display: none; border: 1px solid #d9a441; color: #f0c674;
+    background: rgba(217, 164, 65, .10);
+  }
   .empty { color: var(--muted); text-align: center; padding: 28px 0; font-size: 14px; }
   tr.lib { cursor: pointer; }
   tr.lib:hover td { background: var(--panel2); }
@@ -1596,6 +1628,7 @@ INDEX_HTML = r"""<!doctype html>
   <span class="sys" id="sys"></span>
 </header>
 <main>
+  <div id="envWarn"></div>
   <div class="card">
     <div class="grid">
       <div>
@@ -1686,6 +1719,9 @@ let ifaceKey = "";
 async function loadInterfaces() {
   const d = await api("/api/interfaces");
   $("sys").textContent = d.system;
+  const w = $("envWarn");   // e.g. Parallels Desktop running on macOS
+  w.textContent = d.warning ? "⚠  " + d.warning : "";
+  w.style.display = d.warning ? "block" : "none";
   const sel = $("iface");
   const key = JSON.stringify(d.interfaces);
   // untouched if nothing changed, or while the user has the dropdown open

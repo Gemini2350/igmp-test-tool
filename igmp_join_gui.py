@@ -109,6 +109,32 @@ def list_interfaces():
     return ifaces
 
 
+PARALLELS_WARNING = (
+    "Parallels Desktop is running. On macOS it can keep IGMP reports from reaching "
+    "the network: the join shows up here, but the switch never sees it. "
+    "Quit Parallels Desktop, then leave and join again.")
+
+
+def environment_warning():
+    """Things outside this tool that are known to break IGMP on this machine.
+
+    macOS + Parallels Desktop: the kernel counts membership reports as sent,
+    yet none of them reach the wire while Parallels runs. Its helpers are all
+    named prl_* (prl_client_app, prl_disp_service, prl_naptd, prl_vm_app).
+    """
+    if SYSTEM != "Darwin":
+        return ""
+    try:
+        out = subprocess.check_output(["ps", "-axo", "comm="], text=True,
+                                      errors="replace", timeout=5)
+    except Exception:  # noqa: BLE001
+        return ""
+    for line in out.splitlines():
+        if os.path.basename(line.strip()).startswith("prl_"):
+            return PARALLELS_WARNING
+    return ""
+
+
 # Ports tried when a join is made without a port ("auto-detect"). Always-on
 # discovery ports (mDNS 5353, SSDP 1900, WS-Discovery 3702) are left out on
 # purpose: their traffic would be attributed to any group.
@@ -1295,6 +1321,15 @@ class App:
         pad = {"padx": 6, "pady": 4}
         form = ttk.LabelFrame(root, text=" New join ")
         form.pack(fill="x", padx=12, pady=(12, 6))
+        # banner above the form, only shown while something on this machine
+        # is known to break IGMP (see environment_warning)
+        self.form = form
+        self.env_warning = ""
+        self._warn_scan = ""      # result of the background check, applied in tick()
+        self.warn_lbl = tk.Label(root, justify="left", anchor="w", padx=10, pady=6,
+                                 bg="#fff3cd", fg="#6b4a00", wraplength=820)
+        self.warn_lbl.bind("<Configure>", lambda e: self.warn_lbl.configure(
+            wraplength=max(200, e.width - 24)))   # wrap with the window width
 
         ttk.Label(form, text="Multicast group *").grid(row=0, column=0, sticky="w", **pad)
         ttk.Label(form, text="Source (optional, SSM)").grid(row=0, column=1, sticky="w", **pad)
@@ -1436,9 +1471,23 @@ class App:
         """Explicit refresh (button / startup): synchronous."""
         self._apply_interfaces(list_interfaces())
 
+    def _apply_warning(self, text):
+        self.env_warning = text
+        if text:
+            self.warn_lbl.configure(text="⚠  " + text)
+            self.warn_lbl.pack(fill="x", padx=12, pady=(12, 0), before=self.form)
+        else:
+            self.warn_lbl.pack_forget()
+
     def _iface_scan_loop(self):
-        """Background scan every 5 s; UI is only touched when the list changed."""
+        """Background scan every 5 s; UI is only touched when something changed."""
         while True:
+            try:
+                # only stored here: Tk must not be touched from this thread
+                # before the main loop runs, tick() shows or hides the banner
+                self._warn_scan = environment_warning()
+            except Exception:  # noqa: BLE001
+                pass
             time.sleep(5)
             try:
                 found = list_interfaces()
@@ -1736,6 +1785,8 @@ class App:
                     tags=(tag,))
             if self.kmon or self.qmon:
                 self._render_querier()
+            if self._warn_scan != self.env_warning:
+                self._apply_warning(self._warn_scan)
         except Exception:  # noqa: BLE001
             _log_crash("tick", *sys.exc_info())
         self.root.after(1000, self.tick)
